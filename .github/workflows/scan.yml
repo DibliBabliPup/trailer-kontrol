@@ -18,6 +18,7 @@ concurrency:
 
 jobs:
   scan-and-deploy:
+    timeout-minutes: 6
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}

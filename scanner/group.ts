@@ -3,9 +3,15 @@ import { CINEMAS } from "./cinemas.ts";
 import { normalizeTitle } from "./parse.ts";
 
 function posterScore(url: string): number {
-  if (url.includes("/upload/filmbase/posters/")) return 3;
-  if (url.includes("/upload/")) return 2;
-  return 1;
+  let score = 1;
+  if (url.includes("/upload/filmbase/posters/")) score = 3;
+  else if (url.includes("/upload/")) score = 2;
+  try {
+    if (new URL(url).hostname === "kinomaxtomsk.ru") score -= 4;
+  } catch {
+    // Keep the path-based score when the poster URL is not absolute.
+  }
+  return score;
 }
 
 function pickTitle(cards: FilmCard[]): string {
@@ -67,8 +73,11 @@ export function groupFilms(cinemas: CinemaScanResult[]): GroupedFilm[] {
       .filter((card) => card.posterUrl)
       .sort((a, b) => posterScore(b.posterUrl ?? "") - posterScore(a.posterUrl ?? ""));
     const posterUrl = posterCandidates[0]?.posterUrl ?? null;
+    const alternatePosterUrl =
+      posterCandidates.find((card) => card.posterUrl && card.posterUrl !== posterUrl)?.posterUrl ?? null;
     const posterFallbackUrl =
       posterCandidates.find((card) => card.posterFallbackUrl)?.posterFallbackUrl ??
+      alternatePosterUrl ??
       posterCandidates[0]?.posterFallbackUrl ??
       null;
     const section = groupCards.some((card) => card.section === "now") ? "now" : "soon";

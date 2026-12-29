@@ -1,5 +1,5 @@
 import type { CinemaConfig, CinemaScanResult, FilmCard, FilmSection } from "./types.ts";
-import { fetchText } from "./http.ts";
+import { fetchText, remainingMs } from "./http.ts";
 import {
   absoluteUrl,
   cleanTitle,
@@ -11,9 +11,10 @@ import {
   trailerFromVideo,
 } from "./parse.ts";
 
-const PAGE_TIMEOUT_MS = 18_000;
-const FILM_TIMEOUT_MS = 12_000;
-const CINEMA_ATTEMPTS = 3;
+const PAGE_TIMEOUT_MS = 10_000;
+const FILM_TIMEOUT_MS = 8_000;
+const CINEMA_ATTEMPTS = 2;
+const CINEMA_BUDGET_MS = 28_000;
 
 interface RawListingFilm {
   filmbase_id?: unknown;
@@ -124,10 +125,13 @@ function parseAffiche(cinema: CinemaConfig, html: string, section: FilmSection):
   );
 }
 
-async function loadListing(cinema: CinemaConfig): Promise<{ cards: FilmCard[]; pages: string[] }> {
+async function loadListing(
+  cinema: CinemaConfig,
+  deadlineAt: number,
+): Promise<{ cards: FilmCard[]; pages: string[] }> {
   const homeUrl = toAsciiUrl(`${cinema.baseUrl.replace(/\/$/, "")}/`);
   try {
-    const home = await fetchText(homeUrl, PAGE_TIMEOUT_MS);
+    const home = await fetchText(homeUrl, PAGE_TIMEOUT_MS, 1, deadlineAt);
     const cards = parseHomepage(cinema, home.text);
     if (cards && cards.length > 0) {
       return { cards, pages: ["/"] };
@@ -138,7 +142,7 @@ async function loadListing(cinema: CinemaConfig): Promise<{ cards: FilmCard[]; p
 
   const scheduleUrl = toAsciiUrl(`${cinema.baseUrl.replace(/\/$/, "")}/schedule/`);
   try {
-    const schedule = await fetchText(scheduleUrl, PAGE_TIMEOUT_MS);
+    const schedule = await fetchText(scheduleUrl, PAGE_TIMEOUT_MS, 1, deadlineAt);
     const cards = parseHomepage(cinema, schedule.text);
     if (cards && cards.length > 0) {
       return { cards, pages: ["/schedule/"] };
@@ -150,8 +154,8 @@ async function loadListing(cinema: CinemaConfig): Promise<{ cards: FilmCard[]; p
   const nowUrl = toAsciiUrl(`${cinema.baseUrl.replace(/\/$/, "")}/affiche/`);
   const soonUrl = toAsciiUrl(`${cinema.baseUrl.replace(/\/$/, "")}/affiche/soon/`);
   const [nowPage, soonPage] = await Promise.all([
-    fetchText(nowUrl, PAGE_TIMEOUT_MS),
-    fetchText(soonUrl, PAGE_TIMEOUT_MS),
+    fetchText(nowUrl, PAGE_TIMEOUT_MS, 1, deadlineAt),
+    fetchText(soonUrl, PAGE_TIMEOUT_MS, 1, deadlineAt),
   ]);
   const nowCards = parseAffiche(cinema, nowPage.text, "now") ?? [];
   const soonCards = parseAffiche(cinema, soonPage.text, "soon") ?? [];
@@ -182,7 +186,7 @@ async function deepVerify(cinema: CinemaConfig, cards: FilmCard[]): Promise<Film
   return mapPool(cards, 4, async (card) => {
     const url = toAsciiUrl(`${cinema.baseUrl.replace(/\/$/, "")}/filmbase/${card.filmbaseId}/`);
     try {
-      const page = await fetchText(url, FILM_TIMEOUT_MS, 1);
+      const page = await fetchText(url, FILM_TIMEOUT_MS, 0);
       const verified = trailerFromFilmPage(page.text);
       return {
         ...card,
@@ -202,11 +206,35 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function scanCinemaOnce(cinema: CinemaConfig, deep = false): Promise<CinemaScanResult> {
+function cinemaTimeoutResult(cinema: CinemaConfig, started: number, attemptedAt: string): CinemaScanResult {
+  return {
+    cinemaId: cinema.id,
+    name: cinema.name,
+    city: cinema.city,
+    baseUrl: cinema.baseUrl,
+    unicodeUrl: cinema.unicodeUrl,
+    status: "error",
+    error: `Таймаут проверки ${CINEMA_BUDGET_MS} мс`,
+    checkedAt: attemptedAt,
+    lastSuccessAt: null,
+    lastAttemptAt: attemptedAt,
+    durationMs: Date.now() - started,
+    films: [],
+    nowCount: 0,
+    soonCount: 0,
+    missingTrailerCount: 0,
+    sourcePages: [],
+  };
+}
+
+async function scanCinemaOnce(cinema: CinemaConfig, deep = false, deadlineAt = Date.now() + CINEMA_BUDGET_MS): Promise<CinemaScanResult> {
   const started = Date.now();
   const attemptedAt = new Date().toISOString();
   try {
-    const listing = await loadListing(cinema);
+    if ((remainingMs(deadlineAt) ?? CINEMA_BUDGET_MS) <= 250) {
+      throw new Error(`Таймаут проверки ${CINEMA_BUDGET_MS} мс`);
+    }
+    const listing = await loadListing(cinema, deadlineAt);
     if (listing.cards.length === 0) {
       throw new Error("Сайт вернул пустой список фильмов");
     }
@@ -259,12 +287,34 @@ async function scanCinemaOnce(cinema: CinemaConfig, deep = false): Promise<Cinem
 }
 
 export async function scanCinema(cinema: CinemaConfig, deep = false): Promise<CinemaScanResult> {
-  let last = await scanCinemaOnce(cinema, deep);
-  for (let attempt = 1; attempt < CINEMA_ATTEMPTS && last.status !== "ok"; attempt += 1) {
-    await sleep(900 * attempt);
-    last = await scanCinemaOnce(cinema, deep);
+  const started = Date.now();
+  const attemptedAt = new Date().toISOString();
+  const deadlineAt = started + CINEMA_BUDGET_MS;
+
+  const run = async (): Promise<CinemaScanResult> => {
+    let last = await scanCinemaOnce(cinema, deep, deadlineAt);
+    for (let attempt = 1; attempt < CINEMA_ATTEMPTS && last.status !== "ok"; attempt += 1) {
+      if ((remainingMs(deadlineAt) ?? 0) <= 800) break;
+      await sleep(400 * attempt);
+      last = await scanCinemaOnce(cinema, deep, deadlineAt);
+    }
+    if (last.status !== "ok" && Date.now() - started >= CINEMA_BUDGET_MS) {
+      return cinemaTimeoutResult(cinema, started, attemptedAt);
+    }
+    return last;
+  };
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      run(),
+      new Promise<CinemaScanResult>((resolve) => {
+        timer = setTimeout(() => resolve(cinemaTimeoutResult(cinema, started, attemptedAt)), CINEMA_BUDGET_MS);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
   }
-  return last;
 }
 
 export async function scanCinemas(

@@ -71,7 +71,12 @@ async function main(): Promise<void> {
   const merged = mergeScanResults(fresh, previous);
   const scannedAt = new Date().toISOString();
   const snapshot = buildSnapshot(merged, Date.now() - started, scannedAt);
-  const posters = await attachPosterFallbacks(snapshot, postersDir);
+  const liveDataUrl = process.env.LIVE_DATA_URL || DEFAULT_LIVE_DATA_URL;
+  const liveBaseUrl = liveDataUrl.replace(/\/data\/scan\.json(?:\?.*)?$/, "/");
+  const posters = await attachPosterFallbacks(snapshot, postersDir, {
+    previous,
+    liveBaseUrl,
+  });
   await writeSnapshot(snapshot, outFile);
 
   const summary = {

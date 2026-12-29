@@ -21,6 +21,24 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+export function remainingMs(deadlineAt?: number): number | null {
+  if (!deadlineAt) return null;
+  return deadlineAt - Date.now();
+}
+
+function cappedTimeout(timeoutMs: number, deadlineAt?: number): number {
+  const remaining = remainingMs(deadlineAt);
+  if (remaining == null) return timeoutMs;
+  if (remaining <= 250) {
+    throw new Error("Исчерпан лимит времени запроса");
+  }
+  return Math.max(250, Math.min(timeoutMs, remaining));
+}
+
+function curlExecTimeout(timeoutMs: number): number {
+  return timeoutMs + 1_500;
+}
+
 function describeError(error: unknown, url: string, timeoutMs: number): Error {
   if (error instanceof Error && error.name === "AbortError") {
     return new Error(`Таймаут ${timeoutMs} мс: ${url}`);
@@ -54,21 +72,27 @@ async function curlText(url: string, timeoutMs: number, http1: boolean): Promise
     "Accept-Language: ru-RU,ru;q=0.9",
     url,
   ];
-  const { stdout } = await execFileAsync("curl", args, { maxBuffer: 12_000_000 });
+  const { stdout } = await execFileAsync("curl", args, {
+    maxBuffer: 12_000_000,
+    timeout: curlExecTimeout(timeoutMs),
+  });
   if (!stdout || stdout.length < 200) {
     throw new Error(`Пустой ответ curl: ${url}`);
   }
   return stdout;
 }
 
-async function fetchWithCurl(url: string, timeoutMs: number): Promise<string> {
+async function fetchWithCurl(url: string, timeoutMs: number, deadlineAt?: number): Promise<string> {
   let lastError: unknown;
-  for (let attempt = 0; attempt < 6; attempt += 1) {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
-      return await curlText(url, timeoutMs, attempt % 2 === 0);
+      const attemptTimeout = cappedTimeout(timeoutMs, deadlineAt);
+      return await curlText(url, attemptTimeout, attempt % 2 === 0);
     } catch (error) {
       lastError = error;
-      await sleep(700 * (attempt + 1));
+      const remaining = remainingMs(deadlineAt);
+      if (remaining != null && remaining <= 400) break;
+      await sleep(250 * (attempt + 1));
     }
   }
   throw lastError instanceof Error ? lastError : new Error(`curl не смог загрузить ${url}`);
@@ -77,12 +101,14 @@ async function fetchWithCurl(url: string, timeoutMs: number): Promise<string> {
 export async function fetchText(
   url: string,
   timeoutMs: number,
-  retries = 2,
+  retries = 1,
+  deadlineAt?: number,
 ): Promise<{ url: string; status: number; text: string }> {
   let lastError: unknown;
   for (let attempt = 0; attempt <= retries; attempt += 1) {
+    const attemptTimeout = cappedTimeout(timeoutMs, deadlineAt);
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const timer = setTimeout(() => controller.abort(), attemptTimeout);
     try {
       const response = await fetch(url, {
         method: "GET",
@@ -104,8 +130,10 @@ export async function fetchText(
       if (error instanceof HttpError && error.status >= 400 && error.status < 500) {
         throw error;
       }
+      const remaining = remainingMs(deadlineAt);
+      if (remaining != null && remaining <= 400) break;
       if (attempt < retries) {
-        await sleep(500 * (attempt + 1));
+        await sleep(250 * (attempt + 1));
       }
     } finally {
       clearTimeout(timer);
@@ -113,7 +141,7 @@ export async function fetchText(
   }
 
   try {
-    const text = await fetchWithCurl(url, timeoutMs);
+    const text = await fetchWithCurl(url, timeoutMs, deadlineAt);
     return { url, status: 200, text };
   } catch (curlError) {
     lastError = curlError ?? lastError;
@@ -130,22 +158,26 @@ async function curlBinary(
   const seconds = Math.max(3, Math.ceil(timeoutMs / 1000));
   const tempFile = path.join(os.tmpdir(), `poster-${Date.now()}-${Math.random().toString(16).slice(2)}`);
   try {
-    const { stdout } = await execFileAsync("curl", [
-      "-sS",
-      "-L",
-      ...(http1 ? ["--http1.1"] : []),
-      "--max-time",
-      String(seconds),
-      "-A",
-      USER_AGENT,
-      "-H",
-      "Referer:",
-      "-o",
-      tempFile,
-      "-w",
-      "%{http_code} %{content_type}",
-      url,
-    ]);
+    const { stdout } = await execFileAsync(
+      "curl",
+      [
+        "-sS",
+        "-L",
+        ...(http1 ? ["--http1.1"] : []),
+        "--max-time",
+        String(seconds),
+        "-A",
+        USER_AGENT,
+        "-H",
+        "Referer:",
+        "-o",
+        tempFile,
+        "-w",
+        "%{http_code} %{content_type}",
+        url,
+      ],
+      { timeout: curlExecTimeout(timeoutMs) },
+    );
     const [statusText, ...typeParts] = stdout.trim().split(" ");
     const status = Number(statusText);
     const contentType = typeParts.join(" ") || "application/octet-stream";
@@ -168,14 +200,16 @@ async function curlBinary(
 export async function fetchBinary(
   url: string,
   timeoutMs: number,
-  retries = 5,
+  retries = 1,
+  deadlineAt?: number,
 ): Promise<{ contentType: string; buffer: Buffer }> {
   let lastError: unknown;
   for (let attempt = 0; attempt <= retries; attempt += 1) {
+    const attemptTimeout = cappedTimeout(timeoutMs, deadlineAt);
     try {
       if (attempt === 0) {
         const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), timeoutMs);
+        const timer = setTimeout(() => controller.abort(), attemptTimeout);
         try {
           const response = await fetch(url, {
             method: "GET",
@@ -202,14 +236,16 @@ export async function fetchBinary(
           clearTimeout(timer);
         }
       }
-      return await curlBinary(url, timeoutMs, attempt % 2 === 1);
+      return await curlBinary(url, attemptTimeout, attempt % 2 === 1);
     } catch (error) {
       lastError = error;
       if (error instanceof HttpError && error.status >= 400 && error.status < 500 && !isTlsOrNetworkError(error)) {
         throw error;
       }
+      const remaining = remainingMs(deadlineAt);
+      if (remaining != null && remaining <= 400) break;
       if (attempt < retries) {
-        await sleep(600 * (attempt + 1));
+        await sleep(200 * (attempt + 1));
       }
     }
   }
@@ -242,7 +278,7 @@ export async function fetchJson<T>(url: string, timeoutMs: number): Promise<T | 
       const { stdout } = await execFileAsync(
         "curl",
         ["-sS", "-L", "--fail", "--max-time", String(seconds), "-A", USER_AGENT, "-H", "Accept: application/json", url],
-        { maxBuffer: 12_000_000 },
+        { maxBuffer: 12_000_000, timeout: curlExecTimeout(timeoutMs) },
       );
       if (!stdout) return null;
       return JSON.parse(stdout) as T;
