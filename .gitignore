@@ -1,0 +1,12 @@
+node_modules
+dist
+/data
+.previous
+public/data/*
+!public/data/.gitkeep
+public/posters/*
+!public/posters/.gitkeep
+.env
+.env.*
+*.log
+.DS_Store

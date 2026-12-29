@@ -1,0 +1,66 @@
+name: Scan and deploy
+
+on:
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  scan-and-deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Fetch previous published data
+        run: |
+          mkdir -p .previous
+          if curl -fsSL --retry 3 --retry-delay 2 \
+            "https://diblibablipup.github.io/trailer-kontrol/data/scan.json" \
+            -o .previous/scan.json; then
+            echo "Previous published snapshot downloaded"
+          else
+            echo "No previous published snapshot"
+            rm -f .previous/scan.json
+          fi
+
+      - name: Scan cinema websites
+        env:
+          LIVE_DATA_URL: https://diblibablipup.github.io/trailer-kontrol/data/scan.json
+          PREVIOUS_SNAPSHOT: .previous/scan.json
+        run: npm run scan
+
+      - name: Build static site
+        run: npm run build
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
