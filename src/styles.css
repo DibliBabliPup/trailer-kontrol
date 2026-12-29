@@ -116,6 +116,13 @@ h1 {
   font-weight: 700;
 }
 
+.check-note {
+  margin-top: 10px;
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1.5;
+}
+
 .btn {
   border: 1px solid var(--line);
   background: var(--bg-soft);

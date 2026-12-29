@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { SCAN_HELPER_URL } from "./config";
 import type { GroupedCinemaRef, GroupedFilm, ScanSnapshot } from "./types";
 
 type ViewMode = "films" | "cinemas";
@@ -7,6 +8,16 @@ type SectionFilter = "all" | "now" | "soon";
 
 const DATA_REFRESH_MS = 5 * 60 * 1000;
 const STALE_AFTER_MS = 3 * 60 * 60 * 1000;
+const SCAN_POLL_MS = 10_000;
+const SCAN_WAIT_MS = 5 * 60 * 1000;
+
+type HelperRefreshResponse = {
+  ok?: boolean;
+  running?: boolean;
+  started?: boolean;
+  skipped?: boolean;
+  error?: string;
+};
 
 function assetUrl(relativePath: string): string {
   return new URL(relativePath, document.baseURI).toString();
@@ -126,6 +137,33 @@ async function loadSnapshot(): Promise<ScanSnapshot> {
   return (await response.json()) as ScanSnapshot;
 }
 
+function helperUrl(action?: "refresh"): string {
+  const url = new URL(SCAN_HELPER_URL);
+  if (action) url.searchParams.set("action", action);
+  url.searchParams.set("t", String(Date.now()));
+  return url.toString();
+}
+
+async function requestScanRefresh(): Promise<HelperRefreshResponse> {
+  const response = await fetch(helperUrl("refresh"), { method: "GET", redirect: "follow" });
+  if (!response.ok) {
+    throw new Error(`HTTP ${response.status}`);
+  }
+  return (await response.json()) as HelperRefreshResponse;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    window.setTimeout(resolve, ms);
+  });
+}
+
+function isNewerScan(next: string | null | undefined, current: string | null | undefined): boolean {
+  if (!next) return false;
+  if (!current) return true;
+  return next !== current;
+}
+
 export default function App() {
   const [snapshot, setSnapshot] = useState<ScanSnapshot | null>(null);
   const [view, setView] = useState<ViewMode>("films");
@@ -137,6 +175,21 @@ export default function App() {
   const [copied, setCopied] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [now, setNow] = useState(() => Date.now());
+  const [checking, setChecking] = useState(false);
+  const [checkNote, setCheckNote] = useState<string | null>(null);
+  const snapshotRef = useRef<ScanSnapshot | null>(null);
+  const checkAbortRef = useRef(false);
+
+  snapshotRef.current = snapshot;
+
+  function applySnapshot(data: ScanSnapshot) {
+    setSnapshot(data);
+    setError(null);
+    setSelectedFilm((current) => {
+      if (!current) return current;
+      return data.films.find((film) => film.key === current.key) ?? current;
+    });
+  }
 
   useEffect(() => {
     let cancelled = false;
@@ -145,12 +198,7 @@ export default function App() {
       loadSnapshot()
         .then((data) => {
           if (cancelled) return;
-          setSnapshot(data);
-          setError(null);
-          setSelectedFilm((current) => {
-            if (!current) return current;
-            return data.films.find((film) => film.key === current.key) ?? current;
-          });
+          applySnapshot(data);
         })
         .catch(() => {
           if (!cancelled) setError("Не удалось загрузить данные проверки");
@@ -167,6 +215,7 @@ export default function App() {
 
     return () => {
       cancelled = true;
+      checkAbortRef.current = true;
       window.clearInterval(refreshTimer);
       window.clearInterval(clockTimer);
       document.removeEventListener("visibilitychange", onVisible);
@@ -212,6 +261,73 @@ export default function App() {
     window.setTimeout(() => setCopied(false), 1800);
   }
 
+  async function waitForFreshScan(previousScannedAt: string | null): Promise<ScanSnapshot | null> {
+    const deadline = Date.now() + SCAN_WAIT_MS;
+    while (!checkAbortRef.current && Date.now() < deadline) {
+      await sleep(SCAN_POLL_MS);
+      if (checkAbortRef.current) return null;
+      try {
+        const data = await loadSnapshot();
+        if (isNewerScan(data.scannedAt, previousScannedAt)) {
+          return data;
+        }
+      } catch {
+        // Keep polling until the timeout; a single miss should not stop the check.
+      }
+    }
+    return null;
+  }
+
+  async function checkNow() {
+    if (checking) return;
+    checkAbortRef.current = false;
+    setChecking(true);
+    setCheckNote(null);
+
+    const previousScannedAt = snapshotRef.current?.scannedAt ?? null;
+
+    try {
+      const result = await requestScanRefresh();
+      if (!result.ok) {
+        setCheckNote("Не получилось запустить проверку. Попробуйте чуть позже.");
+        return;
+      }
+
+      if (result.skipped) {
+        try {
+          const latest = await loadSnapshot();
+          if (isNewerScan(latest.scannedAt, previousScannedAt)) {
+            applySnapshot(latest);
+            setCheckNote(null);
+          } else {
+            setCheckNote("Данные только что обновлялись.");
+          }
+        } catch {
+          setCheckNote("Данные только что обновлялись.");
+        }
+        return;
+      }
+
+      if (result.running || result.started) {
+        const fresh = await waitForFreshScan(previousScannedAt);
+        if (checkAbortRef.current) return;
+        if (fresh) {
+          applySnapshot(fresh);
+          setCheckNote(null);
+        } else {
+          setCheckNote("Проверка ещё идёт. Данные появятся на странице, как только она закончится.");
+        }
+        return;
+      }
+
+      setCheckNote("Не получилось запустить проверку. Попробуйте чуть позже.");
+    } catch {
+      setCheckNote("Не получилось связаться с проверкой. Попробуйте чуть позже.");
+    } finally {
+      if (!checkAbortRef.current) setChecking(false);
+    }
+  }
+
   function openCinema(id: string) {
     setCinemaId(id);
     setView("films");
@@ -227,6 +343,9 @@ export default function App() {
             <h1>Контроллер трейлеров</h1>
           </div>
           <div className="header-actions">
+            <button className="btn primary" onClick={checkNow} disabled={checking}>
+              {checking ? "Идёт проверка…" : "Проверить сейчас"}
+            </button>
             <button className="btn ghost" onClick={copyMissing} disabled={!snapshot}>
               {copied ? "Список скопирован" : "Скопировать список без трейлеров"}
             </button>
@@ -237,6 +356,11 @@ export default function App() {
           Данные обновляются автоматически примерно раз в час. Последнее обновление:{" "}
           <strong>{formatWhen(snapshot?.scannedAt ?? null)}</strong>
         </p>
+        {checkNote ? (
+          <p className="check-note" role="status">
+            {checkNote}
+          </p>
+        ) : null}
 
         <section className="kpis">
           <article>
